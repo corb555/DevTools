@@ -1,0 +1,23 @@
+<component name="InspectionProjectProfileManager">
+  <profile version="1.0">
+    <option name="myName" value="Project Default" />
+    <inspection_tool class="DuplicatedCode" enabled="true" level="WEAK WARNING" enabled_by_default="true">
+      <Languages>
+        <language minSize="93" name="Python" />
+      </Languages>
+    </inspection_tool>
+    <inspection_tool class="PyPackageRequirementsInspection" enabled="true" level="WARNING" enabled_by_default="true">
+      <option name="ignoredPackages">
+        <list>
+          <option value="opencv-python" />
+          <option value="numpy" />
+          <option value="rasterio" />
+          <option value="PySide6" />
+          <option value="PyYAML" />
+          <option value="scipy" />
+          <option value="setproctitle" />
+        </list>
+      </option>
+    </inspection_tool>
+  </profile>
+</component>
