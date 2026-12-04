@@ -86,13 +86,15 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def git(context: PublishContext, *args: str, allowed: tuple[int, ...] = (0,)) -> bytes:
+def git(context: PublishContext, *args: str, allowed: tuple[int, ...] = (0,),
+        input_data: bytes | None = None) -> bytes:
     """Execute Git with literal pathspecs and noninteractive credentials.
 
     Args:
         context: Selected project and output sink.
         *args: Git arguments, never shell-expanded.
         allowed: Accepted process return codes.
+        input_data: Optional raw standard input.
 
     Returns:
         Raw standard output, including NUL-delimited records.
@@ -104,9 +106,17 @@ def git(context: PublishContext, *args: str, allowed: tuple[int, ...] = (0,)) ->
     for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
                 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_PREFIX'):
         env.pop(key, None)
+    # check-ignore does not support literal pathspec magic. Its caller supplies
+    # ./-prefixed paths via NUL-delimited stdin instead.
+    if args[0] == 'check-ignore':
+        for key in ('GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS',
+                    'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS'):
+            env.pop(key, None)
+    input_options = ({'stdin': subprocess.DEVNULL} if input_data is None
+                     else {'input': input_data})
     try:
         result = subprocess.run(['git', *args], cwd=context.project, env=env,
-                                stdin=subprocess.DEVNULL, capture_output=True, check=False)
+                                **input_options, capture_output=True, check=False)
     except OSError as exc:
         raise PublishError('GIT_EXEC_FAILED', str(exc)) from exc
     if result.returncode not in allowed:
@@ -251,19 +261,39 @@ def head_blobs(context: PublishContext) -> dict[str, str]:
     return result
 
 
+def ignored_paths(context: PublishContext, paths: set[str]) -> set[str]:
+    """Apply Git's ignore rules even to tracked or staged-deleted paths.
+
+    Args:
+        context: Selected repository.
+        paths: Repository-relative paths returned by Git status.
+
+    Returns:
+        Paths excluded by Git's standard ignore mechanism.
+    """
+    if not paths:
+        return set()
+    data = b''.join(b'./' + os.fsencode(path) + b'\0' for path in sorted(paths))
+    ignored = git(context, 'check-ignore', '--no-index', '-z', '--stdin',
+                  allowed=(0, 1), input_data=data)
+    return {decode(path[2:]) for path in ignored.split(b'\0') if path}
+
+
 def collect_git_changes(context: PublishContext) -> None:
     """Capture reviewable whole-file changes and index identity."""
     # Disable rename detection: old and new paths remain explicit selection units.
     records = git(context, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames')
+    entries = [record for record in records.split(b'\0') if record]
+    ignored = ignored_paths(context, {decode(record[3:]) for record in entries})
     blobs = head_blobs(context)
     changes = {}
-    for record in records.split(b'\0'):
-        if not record:
-            continue
+    for record in entries:
         status = record[:2].decode('ascii')
         path = decode(record[3:])
         if 'U' in status or status in ('AA', 'DD'):
             raise PublishError('UNMERGED_PATH', f'Unmerged path: {path}')
+        if path in ignored:
+            continue
         before = digest(git(context, 'cat-file', 'blob', blobs[path])) if path in blobs else None
         after, mode = working_identity(context.project / path)
         # Preserve an explicit index-only removal rather than treating its
@@ -273,7 +303,7 @@ def collect_git_changes(context: PublishContext) -> None:
         changes[path] = Change(path, status, before, after, mode)
     context.changes = sorted(changes.values(), key=lambda item: item.path)
     context.index = git(context, 'ls-files', '--stage', '-z')
-    context.log(f'INFO {len(changes)} changed paths')
+    context.log(f'INFO {len(changes)} publishable changed paths; {len(ignored)} ignored paths excluded')
 
 
 def read_receipts(context: PublishContext) -> list[dict]:
@@ -724,7 +754,9 @@ def run_gui(root: Path, history_dir: Path) -> int:
         def view_changes(self):
             context = self.context
             def view():
-                context.log(redact(decode(git(context, 'diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--'))))
+                paths = [change.path for change in context.changes]
+                if paths:
+                    context.log(redact(decode(git(context, 'diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--', *paths))))
                 context.log('Untracked files are listed in the pending changes table.')
             self.start('diff', view)
 

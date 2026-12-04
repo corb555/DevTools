@@ -71,17 +71,48 @@ class PublishSafetyTests(unittest.TestCase):
         publish.commit(self.context, {'a.py'}, 'actual message')
         self.assertEqual(self.git('log', '-1', '--format=%B').strip(), b'actual message')
 
-    def test_index_only_cleanup_preserves_working_file(self):
+    def test_ignored_index_only_removal_remains_staged(self):
         self.write('a.pyc', 'cache')
         self.git('add', '-f', 'a.pyc')
         self.git('commit', '-qm', 'legacy debris')
         self.git('rm', '--cached', 'a.pyc')
         self.write('a.py', 'new')
         self.prepare()
-        self.assertIn('- Delete a.pyc', self.context.message)
-        publish.commit(self.context, {'a.pyc', 'a.py'}, 'cleanup')
+        self.assertNotIn('a.pyc', self.context.message)
+        publish.commit(self.context, {'a.py'}, 'update')
         self.assertTrue((self.project / 'a.pyc').exists())
-        self.assertNotIn(b'a.pyc', self.git('ls-tree', '--name-only', 'HEAD'))
+        self.assertIn(b'a.pyc', self.git('ls-tree', '--name-only', 'HEAD'))
+        self.assertIn(b'a.pyc', self.git('diff', '--cached', '--name-only'))
+
+    def test_tracked_ignored_modifications_and_deletions_excluded(self):
+        for name in ('.DS_Store', 'a.pyc', 'gone.pyc', ':odd.pyc'):
+            self.write(name, 'old')
+        self.git('--literal-pathspecs', 'add', '-f', '--', '.DS_Store', 'a.pyc', 'gone.pyc', ':odd.pyc')
+        self.git('commit', '-qm', 'legacy')
+        self.write('.DS_Store', 'new')
+        self.write('a.pyc', 'new')
+        self.write(':odd.pyc', 'new')
+        (self.project / 'gone.pyc').unlink()
+        self.git('add', 'a.pyc')
+        self.write('a.py', 'new')
+        self.prepare()
+        self.assertEqual([c.path for c in self.context.changes], ['a.py'])
+        self.assertNotIn('pyc', self.context.message)
+        self.reject('INVALID_SELECTION', lambda: publish.commit(self.context, {'a.pyc'}, 'bad'))
+        publish.commit(self.context, {'a.py'}, self.context.message)
+        self.assertEqual(self.git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').strip(), b'a.py')
+        self.assertEqual(self.git('diff', '--cached', '--name-only').strip(), b'a.pyc')
+
+    def test_nested_ignore_and_negation(self):
+        self.write('nested/.gitignore', '*.txt\n!keep.txt\n')
+        self.write('nested/skip.txt', 'skip')
+        self.write('nested/keep.txt', 'keep')
+        self.git('add', '-f', 'nested/skip.txt', 'nested/keep.txt', 'nested/.gitignore')
+        self.git('commit', '-qm', 'nested')
+        self.write('nested/skip.txt', 'new')
+        self.write('nested/keep.txt', 'new')
+        self.prepare()
+        self.assertEqual([c.path for c in self.context.changes], ['nested/keep.txt'])
 
     def test_index_only_removal_with_excluded_staged_path(self):
         self.git('rm', '--cached', 'a.py')

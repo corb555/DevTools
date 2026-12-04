@@ -2,6 +2,12 @@
 
 ## 2026-12-04
 
+<!-- deployment:e405a34d22118c3c2894049d461da59f1e5926fb9ba5c98bc24a8ef6098eede3 -->
+### Honor Git ignore rules in publication plans
+
+Exclude ignored paths, including previously tracked and staged files, from publication review and commit messages using Git check-ignore. Preserve excluded staged changes and existing preparation and publication functionality.
+
+
 <!-- deployment:e2a0e7ec24820b4a772e8bf43033d5a844a1ee239fd0be0cf37705c85b74d115 -->
 ### Simplify Git Publish repository validation
 
