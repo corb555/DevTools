@@ -2,6 +2,12 @@
 
 ## 2026-12-04
 
+<!-- deployment:e2a0e7ec24820b4a772e8bf43033d5a844a1ee239fd0be0cf37705c85b74d115 -->
+### Simplify Git Publish repository validation
+
+Require a root .gitignore without enforcing repository artifact policies. Preserve configured preparation jobs, deployment-aware messages, selected commits and push; handle staged index-only removals without re-adding local files. Update regression tests.
+
+
 <!-- deployment:f0168039832c812fece1814e31d3f91b24be045d302286f92ae3a1482cd74644 -->
 ### Improve deployment warning presentation
 

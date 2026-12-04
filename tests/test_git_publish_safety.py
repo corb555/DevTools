@@ -60,71 +60,87 @@ class PublishSafetyTests(unittest.TestCase):
         self.prepare()
         self.assertEqual([c.path for c in self.context.changes], ['docs/API.md'])
 
-    def test_tracked_ignored_stops_before_jobs(self):
+    def test_tracked_ignored_does_not_block_jobs_or_commit(self):
         self.write('a.pyc', 'cache')
         self.git('add', '-f', 'a.pyc')
         self.git('commit', '-qm', 'legacy debris')
         self.write('pyproject.toml', '[tool.publish.jobs]\nJob="touch ran"\n')
-        self.reject('REPOSITORY_HYGIENE_FAILED', self.prepare)
-        self.assertFalse((self.project / 'ran').exists())
-        self.assertTrue(any(d['code'] == 'TRACKED_IGNORED_FILES' for d in self.context.diagnostics))
+        self.write('a.py', 'new')
+        self.prepare()
+        self.assertTrue((self.project / 'ran').exists())
+        publish.commit(self.context, {'a.py'}, 'actual message')
+        self.assertEqual(self.git('log', '-1', '--format=%B').strip(), b'actual message')
 
-    def test_index_only_cleanup_requires_explicit_commit(self):
+    def test_index_only_cleanup_preserves_working_file(self):
         self.write('a.pyc', 'cache')
         self.git('add', '-f', 'a.pyc')
         self.git('commit', '-qm', 'legacy debris')
         self.git('rm', '--cached', 'a.pyc')
-        self.reject('REPOSITORY_HYGIENE_FAILED', self.prepare)
-        self.assertTrue(any(d['code'] == 'INDEX_ONLY_REMOVALS' for d in self.context.diagnostics))
-        self.git('commit', '-qm', 'cleanup')
+        self.write('a.py', 'new')
         self.prepare()
+        self.assertIn('- Delete a.pyc', self.context.message)
+        publish.commit(self.context, {'a.pyc', 'a.py'}, 'cleanup')
         self.assertTrue((self.project / 'a.pyc').exists())
-        self.assertTrue(self.context.prepared)
+        self.assertNotIn(b'a.pyc', self.git('ls-tree', '--name-only', 'HEAD'))
 
-    def test_visible_artifact_blocks(self):
+    def test_index_only_removal_with_excluded_staged_path(self):
+        self.git('rm', '--cached', 'a.py')
+        self.write('b.py', 'new')
+        self.git('add', 'b.py')
+        self.prepare()
+        self.reject('INDEX_SELECTION_CONFLICT', lambda: publish.commit(self.context, {'a.py'}, 'cleanup'))
+        publish.commit(self.context, {'a.py', 'b.py'}, 'cleanup')
+        self.assertTrue((self.project / 'a.py').exists())
+        self.assertNotIn(b'a.py', self.git('ls-tree', '--name-only', 'HEAD'))
+
+    def test_visible_artifacts_allowed(self):
         self.write('Project.egg-info/PKG-INFO', 'metadata')
         self.write('archive.zip', 'archive')
-        self.reject('REPOSITORY_HYGIENE_FAILED', self.prepare)
-        self.assertFalse(self.context.prepared)
+        self.prepare()
+        publish.commit(self.context, {'archive.zip'}, 'archive')
+        self.assertIn(b'archive.zip', self.git('ls-tree', '--name-only', 'HEAD'))
 
-    def test_jobs_cannot_generate_visible_artifacts(self):
+    def test_jobs_can_generate_visible_artifacts(self):
         self.write('pyproject.toml', '[tool.publish.jobs]\nJob="touch archive.zip"\n')
-        self.reject('REPOSITORY_HYGIENE_FAILED', self.prepare)
+        self.prepare()
         self.assertTrue((self.project / 'archive.zip').exists())
 
-    def test_jobs_cannot_change_ignore(self):
+    def test_jobs_can_change_ignore(self):
         self.write('pyproject.toml', '[tool.publish.jobs]\nJob="echo extra >> .gitignore"\n')
-        self.reject('PREPARATION_CHANGED', self.prepare)
+        self.prepare()
+        self.assertTrue(self.context.prepared)
 
-    def test_commit_revalidates_hygiene(self):
+    def test_commit_rejects_stale_review(self):
         self.write('a.py', 'new')
         self.prepare()
         self.write('archive.zip', 'archive')
         before = self.git('rev-parse', 'HEAD')
-        self.reject('REPOSITORY_HYGIENE_FAILED', lambda: publish.commit(self.context, {'a.py'}, 'update'))
+        self.reject('PLAN_CHANGED', lambda: publish.commit(self.context, {'a.py'}, 'update'))
         self.assertEqual(self.git('rev-parse', 'HEAD'), before)
-        self.assertFalse(self.context.prepared)
 
-    def test_first_commit_must_include_ignore(self):
+    def test_uncommitted_ignore_allowed(self):
         self.git('rm', '--cached', '.gitignore')
         self.git('commit', '-qm', 'remove ignore')
         self.write('a.py', 'new')
         self.prepare()
-        self.reject('UNCOMMITTED_GITIGNORE', lambda: publish.commit(self.context, {'a.py'}, 'update'))
-        publish.commit(self.context, {'a.py', '.gitignore'}, 'update')
-        self.assertIn(b'.gitignore', self.git('ls-tree', '--name-only', 'HEAD'))
+        publish.commit(self.context, {'a.py'}, 'update')
+        self.assertNotIn(b'.gitignore', self.git('ls-tree', '--name-only', 'HEAD'))
 
-    def test_push_blocks_debris_in_head_even_if_removed_from_index(self):
+    def test_push_allows_committed_artifacts_and_uncommitted_ignore(self):
+        self.git('rm', '--cached', '.gitignore')
         self.write('archive.zip', 'archive')
         self.git('add', 'archive.zip')
         self.git('commit', '-qm', 'debris')
-        self.git('rm', 'archive.zip')
-        self.reject('COMMITTED_DEVELOPMENT_ARTIFACTS', lambda: publish.push(self.context))
-
-    def test_push_requires_committed_ignore(self):
-        self.git('rm', '--cached', '.gitignore')
-        self.git('commit', '-qm', 'remove ignore')
-        self.reject('UNCOMMITTED_GITIGNORE', lambda: publish.push(self.context))
+        remote = self.root / 'remote.git'
+        subprocess.check_call(['git', 'init', '--bare', '-q', str(remote)])
+        self.git('remote', 'add', 'origin', str(remote))
+        self.git('push', '-u', 'origin', 'main')
+        self.write('a.py', 'new')
+        self.prepare()
+        publish.commit(self.context, {'a.py'}, self.context.message)
+        publish.push(self.context)
+        self.assertEqual(self.git('rev-parse', 'HEAD'),
+                         subprocess.check_output(['git', '-C', str(remote), 'rev-parse', 'main']))
 
     def test_missing_history_is_warning(self):
         self.write('a.py', 'new')
