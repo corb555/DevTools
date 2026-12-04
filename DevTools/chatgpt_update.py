@@ -504,7 +504,7 @@ def run_gui(root: Path, zipdir: Path, ignore_warnings: bool) -> int:
             super().__init__()
             self.engine = DeploymentEngine(root)
             self.plan = None
-            self.setWindowTitle('ChatGPT Deployment')
+            self.setWindowTitle('Process ChatGPT Update')
             self.resize(1050, 750)
             layout = QVBoxLayout(self)
             layout.addWidget(QLabel(f'Projects: {root}\nZIP directory: {zipdir}'))
@@ -523,7 +523,7 @@ def run_gui(root: Path, zipdir: Path, ignore_warnings: bool) -> int:
             copy.clicked.connect(lambda: QApplication.clipboard().setText(self.console.toPlainText()))
             comparison = QPushButton('Copy Comparison')
             comparison.clicked.connect(self.copy_comparison)
-            self.deploy_button = QPushButton('Deploy')
+            self.deploy_button = QPushButton('Deploy Update')
             self.deploy_button.setEnabled(False)
             self.deploy_button.clicked.connect(self.deploy)
             buttons.addWidget(refresh)
@@ -575,7 +575,7 @@ def run_gui(root: Path, zipdir: Path, ignore_warnings: bool) -> int:
                     return
             result = self.engine.deploy(self.plan)
             self.refresh()
-            self.console.setPlainText(result.report() + ('\nSUCCESS: Archive deleted.' if result.valid else '\nFAILED: Review diagnostics.'))
+            self.console.setPlainText(result.report() + ('\nArchive deleted.\nSUCCESS' if result.valid else '\nFAILED: Review diagnostics.'))
             self.plan = None
             self.deploy_button.setEnabled(False)
 

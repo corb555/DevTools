@@ -139,13 +139,13 @@ Generate the manifest programmatically from verified paths and original files ra
 From the projects root, after downloading the archive into `chatgpt/`:
 
 ```bash
-python deploy_chatgpt.py --zipdir chatgpt
+python chatgpt_update.py --zipdir chatgpt
 ```
 
 Optional:
 
 ```bash
-python deploy_chatgpt.py --zipdir chatgpt --ignore_warnings
+python chatgpt_update.py --zipdir chatgpt --ignore_warnings
 ```
 
 `--zipdir` defaults to `chatgpt`; `--ignore_warnings` defaults to false. PySide6 is required for the GUI.

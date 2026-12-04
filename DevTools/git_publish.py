@@ -17,6 +17,12 @@ import tomllib
 from typing import Callable
 
 CONFIG = 'pyproject.toml'
+GITIGNORE = '.gitignore'
+ARTIFACT_DIRECTORIES = frozenset({
+    '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache',
+    '.venv', 'venv', '.eggs', '.idea', 'zipfiles', 'htmlcov',
+})
+ARTIFACT_SUFFIXES = ('.pyc', '.pyo', '.zip')
 HISTORY = 'history'
 POLL_SECONDS = 0.1
 CANCEL_TIMEOUT = 3
@@ -68,6 +74,7 @@ class PublishContext:
     head: str = ''
     index: bytes = b''
     config_hash: str = ''
+    ignore_hash: str = ''
     message: str = ''
     prepared: bool = False
     committed: str = ''
@@ -127,12 +134,103 @@ def validate_project(context: PublishContext) -> None:
     root = Path(decode(git(context, 'rev-parse', '--show-toplevel')).rstrip('\n')).resolve()
     if root != context.project.resolve():
         raise PublishError('INVALID_PROJECT', 'Selected directory is not the Git repository root')
+    ignore = context.project / GITIGNORE
+    if not ignore.is_file() or ignore.is_symlink():
+        raise PublishError('MISSING_GITIGNORE',
+                           f'Required regular .gitignore is missing or invalid: {ignore}',
+                           path=str(ignore))
+    context.ignore_hash = digest(ignore.read_bytes())
     context.branch = decode(git(context, 'symbolic-ref', '--short', 'HEAD')).strip()
     context.head = decode(git(context, 'rev-parse', '--verify', 'HEAD')).strip()
     for name in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'BISECT_LOG'):
         path = Path(decode(git(context, 'rev-parse', '--git-path', name)).strip())
         if (context.project / path).exists():
             raise PublishError('GIT_OPERATION_IN_PROGRESS', f'Finish existing Git operation: {name}')
+
+
+def git_paths(context: PublishContext, *args: str) -> set[str]:
+    """Read NUL-delimited Git paths without losing whitespace."""
+    return {decode(path) for path in git(context, *args).split(b'\0') if path}
+
+
+def is_development_artifact(path: str) -> bool:
+    """Identify likely development debris; never filter Git's change list.
+
+    Args:
+        path: Repository-relative Git path.
+
+    Returns:
+        Whether the path matches a conservative development artifact policy.
+    """
+    parts = path.casefold().split('/')
+    return (any(part in ARTIFACT_DIRECTORIES or part.endswith('.egg-info')
+                for part in parts[:-1])
+            or parts[-1] in {'.ds_store', '.coverage'}
+            or parts[-1].endswith(ARTIFACT_SUFFIXES)
+            or parts[:2] == ['tests', 'old']
+            or parts == ['docs', 'api_v2.md'])
+
+
+def validate_repository_hygiene(context: PublishContext) -> None:
+    """Reject tracked ignored files and likely artifacts before publication.
+
+    Git determines ignored paths. The artifact policy only reports and blocks
+    suspicious paths; it never silently excludes, stages or removes files.
+    Existing tracked debris must be cleaned up explicitly outside Publish.
+    """
+    ignored = git_paths(context, 'ls-files', '-ci', '--exclude-standard', '-z')
+    tracked = git_paths(context, 'ls-files', '-z')
+    untracked = git_paths(context, 'ls-files', '--others', '--exclude-standard', '-z')
+    artifacts = {path for path in tracked | untracked if is_development_artifact(path)}
+    staged_deletions = git_paths(context, 'diff', '--cached', '--diff-filter=D',
+                                 '--name-only', '--no-renames', '-z')
+    index_only_removals = sorted(path for path in staged_deletions
+                                 if os.path.lexists(context.project / path))
+    if index_only_removals:
+        context.report('INDEX_ONLY_REMOVALS',
+                       'Staged removals still exist on disk. Commit these index-only '
+                       'removals explicitly with Git before using whole-file Publish.',
+                       'error', paths=index_only_removals)
+        for path in index_only_removals:
+            context.log(f'  {path!r}')
+    if ignored:
+        context.report('TRACKED_IGNORED_FILES',
+                       f'{len(ignored)} ignored paths remain in the Git index. '
+                       'Review git ls-files -ci --exclude-standard; remove unwanted paths '
+                       'from the index explicitly.', 'error', paths=sorted(ignored))
+        for path in sorted(ignored):
+            context.log(f'  {path!r}')
+    if artifacts:
+        context.report('DEVELOPMENT_ARTIFACTS',
+                       f'{len(artifacts)} likely development artifact paths are visible to Git. '
+                       'Review .gitignore and clean up tracked artifacts explicitly.',
+                       'error', paths=sorted(artifacts))
+        for path in sorted(artifacts):
+            context.log(f'  {path!r}')
+    if ignored or artifacts or index_only_removals:
+        raise PublishError('REPOSITORY_HYGIENE_FAILED',
+                           'Repository hygiene checks failed; operation stopped.',
+                           tracked_ignored=sorted(ignored), artifacts=sorted(artifacts),
+                           index_only_removals=index_only_removals)
+
+
+def validate_push_tree(context: PublishContext) -> None:
+    """Reject a committed tree containing known development artifacts.
+
+    This checks the current commit, not every historical commit being pushed.
+    """
+    paths = git_paths(context, 'ls-tree', '-r', '--name-only', '-z', context.head)
+    ignore_entry = git(context, 'ls-tree', context.head, '--', GITIGNORE)
+    if not ignore_entry.startswith((b'100644 blob ', b'100755 blob ')):
+        raise PublishError('UNCOMMITTED_GITIGNORE',
+                           'Commit the root .gitignore before pushing.')
+    artifacts = sorted(path for path in paths if is_development_artifact(path))
+    if artifacts:
+        for path in artifacts:
+            context.log(f'  {path!r}')
+        raise PublishError('COMMITTED_DEVELOPMENT_ARTIFACTS',
+                           'HEAD contains development artifacts; commit an explicit cleanup first.',
+                           paths=artifacts)
 
 
 def load_configuration(context: PublishContext) -> None:
@@ -301,8 +399,15 @@ def reconcile_deployment_history(context: PublishContext) -> None:
 
     Unmatched histories are not presented as verified engineering intent.
     """
+    directory = context.history_dir / context.project.name
+    context.log(f'INFO Deployment history: {directory}')
+    if not directory.is_dir():
+        context.report('MISSING_DEPLOYMENT_HISTORY',
+                       f'Deployment history directory does not exist: {directory}')
     context.receipts = read_receipts(context)
+    context.log(f'INFO {len(context.receipts)} valid deployment receipts')
     context.attribution = {}
+    incomplete = 0
     for change in context.changes:
         cursor = change.working_sha256
         if cursor is None or cursor == change.head_sha256:
@@ -321,8 +426,16 @@ def reconcile_deployment_history(context: PublishContext) -> None:
         if chain and cursor == change.head_sha256:
             context.attribution[change.path] = list(reversed(chain))
         elif chain:
+            incomplete += 1
             context.report('PARTIAL_ATTRIBUTION', f'Incomplete deployment chain: {change.path}')
             # Do not assert incomplete engineering intent as verified.
+    matched = len(context.attribution)
+    context.log(f'INFO Deployment attribution: {matched} matched, '
+                f'{len(context.changes) - matched} unmatched, '
+                f'{incomplete} incomplete chains')
+    if context.changes and not matched:
+        context.report('NO_DEPLOYMENT_ATTRIBUTION',
+                       'No changed paths match deployment receipts; review commit message manually.')
 
 
 def generate_commit_message(context: PublishContext, selected: set[str] | None = None) -> str:
@@ -365,11 +478,11 @@ def prepare_publish(context: PublishContext) -> None:
     context.prepared = False
     context.committed = ''
     context.diagnostics.clear()
-    execute_steps(context, validate_project, load_configuration)
-    baseline = (context.head, context.branch, context.config_hash)
-    execute_steps(context, run_jobs, validate_project, load_configuration)
-    if baseline != (context.head, context.branch, context.config_hash):
-        error = PublishError('PREPARATION_CHANGED', 'Jobs changed the branch, HEAD or publishing configuration; review and prepare again')
+    execute_steps(context, validate_project, validate_repository_hygiene, load_configuration)
+    baseline = (context.head, context.branch, context.config_hash, context.ignore_hash)
+    execute_steps(context, run_jobs, validate_project, validate_repository_hygiene, load_configuration)
+    if baseline != (context.head, context.branch, context.config_hash, context.ignore_hash):
+        error = PublishError('PREPARATION_CHANGED', 'Jobs changed the branch, HEAD, .gitignore or publishing configuration; review and prepare again')
         context.report(error.code, str(error), 'error')
         raise error
     execute_steps(context, collect_git_changes, reconcile_deployment_history, generate_commit_message)
@@ -380,12 +493,23 @@ def validate_commit_plan(context: PublishContext) -> None:
     """Reject stale reviewed content, branch, configuration or index state."""
     if not context.prepared:
         raise PublishError('PLAN_REQUIRED', 'Prepare a publication plan first')
+    context.step = 'validate_commit_plan'
     probe = PublishContext(context.project, context.history_dir, log=lambda _: None)
-    validate_project(probe)
-    load_configuration(probe)
-    collect_git_changes(probe)
-    if (probe.head, probe.branch, probe.index, probe.config_hash, probe.changes) != (
-            context.head, context.branch, context.index, context.config_hash, context.changes):
+    probe.step = context.step
+    try:
+        validate_project(probe)
+        # Preserve detailed hygiene diagnostics in the real operation context.
+        probe.log = context.log
+        probe.diagnostics = context.diagnostics
+        validate_repository_hygiene(probe)
+        probe.log = lambda _: None
+        load_configuration(probe)
+        collect_git_changes(probe)
+    except (PublishError, OSError, ValueError):
+        context.prepared = False
+        raise
+    if (probe.head, probe.branch, probe.index, probe.config_hash, probe.ignore_hash, probe.changes) != (
+            context.head, context.branch, context.index, context.config_hash, context.ignore_hash, context.changes):
         context.prepared = False
         raise PublishError('PLAN_CHANGED', 'Project changed after preparation; prepare again')
 
@@ -396,6 +520,9 @@ def commit(context: PublishContext, selected: set[str], message: str) -> None:
     paths = sorted(selected)
     if not paths or not selected <= {c.path for c in context.changes} or not message.strip():
         raise PublishError('INVALID_SELECTION', 'Select reviewed paths and provide a commit message')
+    if GITIGNORE not in head_blobs(context) and GITIGNORE not in selected:
+        raise PublishError('UNCOMMITTED_GITIGNORE',
+                           'Include the root .gitignore in the first publication that adds it.')
     # Whole-file publication cannot preserve a selected staged-only version
     # that has been reverted in the working tree. Do not silently discard it.
     for change in context.changes:
@@ -428,8 +555,8 @@ def create_commit(context: PublishContext, paths: list[str], message: str) -> No
 def push(context: PublishContext, *, expected_commit: str | None = None,
          expected_branch: str | None = None) -> None:
     """Push the current branch to its configured upstream, never force."""
+    execute_steps(context, validate_project, validate_repository_hygiene, validate_push_tree)
     context.step = 'validate_upstream'
-    validate_project(context)
     if expected_commit is not None and (context.head != expected_commit or context.branch != expected_branch):
         raise PublishError('PLAN_CHANGED', 'Branch or HEAD changed after commit; review before pushing')
     remote = decode(git(context, 'config', '--get', f'branch.{context.branch}.remote')).strip()
@@ -485,7 +612,7 @@ def run_gui(root: Path, history_dir: Path) -> int:
     class Window(QMainWindow):
         def __init__(self):
             super().__init__()
-            self.setWindowTitle('DevTools — Publish')
+            self.setWindowTitle('Git Publish')
             self.resize(1100, 850)
             self.context = None
             self.thread = None
@@ -694,6 +821,7 @@ def run_gui(root: Path, history_dir: Path) -> int:
         def push_only(self):
             if QMessageBox.question(self, 'Authorize push', f'Push {self.context.project.name} current branch to its configured upstream?') == QMessageBox.StandardButton.Yes:
                 context = self.context
+                context.diagnostics.clear()
                 self.start('push', lambda: push(context))
 
         def copy_diagnostics(self):

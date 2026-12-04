@@ -1,0 +1,27 @@
+# DevTools Change Log
+
+## 2026-12-03
+
+<!-- deployment:a83ef514602b8f6efa5079267051b63c3493e8073186b00a83a36b45e019118c -->
+### Guard Git publication against repository hygiene failures
+
+Require a root .gitignore, reject tracked ignored files and visible development artifacts, revalidate before commit and push, protect index-only removals, and report deployment attribution statistics.
+
+
+<!-- deployment:5d7cf247c35c747c62457c060a6c3d66f11b55bae84018ddb755451d3676ef9d -->
+### Isolate publishing worker from Qt
+
+Replace Qt worker signals with a plain Python thread and thread-safe event queue drained by a GUI-thread timer. Add background commit/push and error-delivery regression tests.
+
+
+<!-- deployment:2e11202b3d8d92bed31095a1492bf52512e83e756c61008c36675cb6d7a64270 -->
+### Fix publishing GUI thread affinity
+
+Route worker output, status and completion through explicitly queued GUI slots; clean up workers on thread termination. Improve missing publishing configuration diagnostics and log the selected project path. Disable diagnostic copying during active operations.
+
+
+<!-- deployment:78b3434b4f212fe255547460e982facab688142776cce488049f7d3bfe33cdd5 -->
+### Implement generic project publishing workflow
+
+Execute explicitly configured preparation jobs, reconcile Git changes with deployment receipts, generate editable commit messages, and commit or push selected changes using existing Git credentials. Add a PySide6 interface and regression tests.
+

@@ -24,10 +24,12 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 
-
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["DevTools*"]
 
 [project.scripts]
-deploy-chatgpt = "DevTools.deploy_chatgpt:main"
+chatgpt-update = "DevTools.chatgpt_update:main"
+git-publish = "DevTools.git_publish:main"
+
+[tool.publish.jobs]
