@@ -756,6 +756,7 @@ def run_gui(root: Path, history_dir: Path) -> int:
             item.setText(1, status)
 
         def prepare(self):
+            self.console.clear()
             self.jobs.clear()
             self.changes.clear()
             self.message.clear()

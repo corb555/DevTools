@@ -2,6 +2,12 @@
 
 ## 2026-12-03
 
+<!-- deployment:3fbdc5b09bb1a2c86bbaef3ef24655f9b7d820b527460bb63eac3664c57be877 -->
+### Clear console on Prepare
+
+Start each preparation attempt with an empty console before logging the project and workflow diagnostics.
+
+
 <!-- deployment:a83ef514602b8f6efa5079267051b63c3493e8073186b00a83a36b45e019118c -->
 ### Guard Git publication against repository hygiene failures
 
