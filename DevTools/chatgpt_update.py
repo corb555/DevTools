@@ -493,11 +493,48 @@ class DeploymentEngine:
         return fresh
 
 
+def format_warning(diagnostic: Diagnostic) -> str:
+    """Format a deployment warning for human review without raw metadata.
+
+    Args:
+        diagnostic: Structured warning produced by the deployment engine.
+
+    Returns:
+        Plain text with grouped paths and readable file metadata.
+    """
+    if diagnostic.code != 'DUPLICATE_BASENAME':
+        return '\n'.join(part for part in (diagnostic.code, diagnostic.message,
+                                             diagnostic.path) if part)
+    details = diagnostic.details
+    matches = details['matches']
+    affected = set(details['affected_paths'])
+    copies = {item['path']: item for item in details['copies']}
+    basename = PurePosixPath(matches[0]).name
+    lines = [basename, '─' * len(basename)]
+    for path in matches:
+        item = copies.get(path)
+        lines.append(f'  {path}' + ('  [deployment target]' if path in affected else ''))
+        if item is None:
+            lines.append('      New incoming file')
+        else:
+            modified = datetime.fromisoformat(item['modified_at'])
+            lines.append(f"      {item['size']:,} bytes  |  {modified:%Y-%m-%d %H:%M:%S %Z}")
+    identical = details['identical_contents']
+    comparison = ('Existing copies are byte-identical.' if identical is True else
+                  'Existing copies have different contents.' if identical is False else
+                  'Not enough existing copies to compare.')
+    lines.extend(['', comparison,
+                  'Deployment affects this group.' if affected else
+                  'Pre-existing duplicates; no paths affected by this deployment.'])
+    return '\n'.join(lines)
+
+
 def run_gui(root: Path, zipdir: Path, ignore_warnings: bool) -> int:
     """Run the Qt deployment preview and console."""
     from PySide6.QtCore import QFileSystemWatcher, Qt
     from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-        QListWidget, QPlainTextEdit, QPushButton, QMessageBox, QSplitter)
+        QListWidget, QPlainTextEdit, QPushButton, QMessageBox, QSplitter,
+        QDialog, QDialogButtonBox)
 
     class Window(QWidget):
         def __init__(self):
@@ -565,13 +602,44 @@ def run_gui(root: Path, zipdir: Path, ignore_warnings: bool) -> int:
             else:
                 QMessageBox.information(self, 'Duplicate comparison', 'No existing duplicate copies to compare.')
 
+        def confirm_warnings(self, warnings: list[Diagnostic]) -> bool:
+            """Present all warnings in a resizable, scrollable confirmation dialog."""
+            dialog = QDialog(self)
+            dialog.setWindowTitle('Deployment warnings')
+            dialog.resize(800, 500)
+            layout = QVBoxLayout(dialog)
+            duplicate_count = sum(d.code == 'DUPLICATE_BASENAME' for d in warnings)
+            heading = QLabel(f'{duplicate_count} duplicate filename group(s) detected. '
+                             'Verify intended locations before deploying.' if duplicate_count else
+                             'Review the following warnings before deploying.')
+            heading.setWordWrap(True)
+            layout.addWidget(heading)
+            content = QPlainTextEdit()
+            content.setReadOnly(True)
+            content.setPlainText('\n\n'.join(format_warning(d) for d in warnings))
+            layout.addWidget(content, 1)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel |
+                                       QDialogButtonBox.StandardButton.Ok)
+            proceed = buttons.button(QDialogButtonBox.StandardButton.Ok)
+            proceed.setText('Continue')
+            proceed.setAutoDefault(False)
+            cancel = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+            cancel.setDefault(True)
+            copy = buttons.addButton('Copy Diagnostics', QDialogButtonBox.ButtonRole.ActionRole)
+            copy.clicked.connect(lambda: QApplication.clipboard().setText(
+                json.dumps([asdict(d) for d in warnings], indent=2, ensure_ascii=False)))
+            buttons.accepted.connect(dialog.accept)
+            buttons.rejected.connect(dialog.reject)
+            layout.addWidget(buttons)
+            cancel.setFocus()
+            return dialog.exec() == QDialog.DialogCode.Accepted
+
         def deploy(self):
             if not self.plan or not self.plan.valid:
                 return
             warnings = [d for d in self.plan.diagnostics if d.severity == 'warning']
             if warnings and not ignore_warnings:
-                answer = QMessageBox.warning(self, 'Deployment warnings', '\n\n'.join(f'{d.code}: {d.message}\n{d.path}\n{d.details}' for d in warnings), QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
-                if answer != QMessageBox.StandardButton.Ok:
+                if not self.confirm_warnings(warnings):
                     return
             result = self.engine.deploy(self.plan)
             self.refresh()

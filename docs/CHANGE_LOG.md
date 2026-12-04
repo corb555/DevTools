@@ -1,5 +1,13 @@
 # DevTools Change Log
 
+## 2026-12-04
+
+<!-- deployment:f0168039832c812fece1814e31d3f91b24be045d302286f92ae3a1482cd74644 -->
+### Improve deployment warning presentation
+
+Group duplicate filenames and display readable file metadata in a scrollable confirmation dialog while preserving structured diagnostics and existing deployment safeguards.
+
+
 ## 2026-12-03
 
 <!-- deployment:3fbdc5b09bb1a2c86bbaef3ef24655f9b7d820b527460bb63eac3664c57be877 -->
