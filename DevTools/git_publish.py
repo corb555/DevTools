@@ -140,8 +140,14 @@ def decode(data: bytes) -> str:
 
 
 def validate_project(context: PublishContext) -> None:
-    """Require a repository root on a named branch with an existing commit."""
-    root = Path(decode(git(context, 'rev-parse', '--show-toplevel')).rstrip('\n')).resolve()
+    """Require a repository root on a named branch, including an unborn branch."""
+    try:
+        root = Path(decode(git(context, 'rev-parse', '--show-toplevel')).rstrip('\n')).resolve()
+    except PublishError as exc:
+        if 'not a git repository' in str(exc).lower():
+            raise PublishError('MISSING_REPOSITORY',
+                               'Initialize Git in the selected project before publishing.') from exc
+        raise
     if root != context.project.resolve():
         raise PublishError('INVALID_PROJECT', 'Selected directory is not the Git repository root')
     ignore = context.project / GITIGNORE
@@ -150,7 +156,7 @@ def validate_project(context: PublishContext) -> None:
                            f'Required regular .gitignore is missing or invalid: {ignore}',
                            path=str(ignore))
     context.branch = decode(git(context, 'symbolic-ref', '--short', 'HEAD')).strip()
-    context.head = decode(git(context, 'rev-parse', '--verify', 'HEAD')).strip()
+    context.head = decode(git(context, 'rev-parse', '--verify', '--quiet', 'HEAD', allowed=(0, 1))).strip()
     for name in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'BISECT_LOG'):
         path = Path(decode(git(context, 'rev-parse', '--git-path', name)).strip())
         if (context.project / path).exists():
@@ -253,6 +259,8 @@ def working_identity(path: Path) -> tuple[str | None, int | None]:
 
 def head_blobs(context: PublishContext) -> dict[str, str]:
     """Map tracked HEAD paths to Git blob identifiers."""
+    if not context.head:
+        return {}
     result = {}
     for record in git(context, 'ls-tree', '-r', '-z', 'HEAD').split(b'\0'):
         if not record:
@@ -299,6 +307,12 @@ def collect_git_changes(context: PublishContext) -> None:
             continue
         before = digest(git(context, 'cat-file', 'blob', blobs[path])) if path in blobs else None
         after, mode = working_identity(context.project / path)
+        if not context.head:
+            # The initial snapshot contains only existing, eligible working files.
+            # Keep the actual index identity for stale-plan detection.
+            if after is not None:
+                changes[path] = Change(path, 'A ', None, after, mode)
+            continue
         # Preserve an explicit index-only removal rather than treating its
         # retained working file as a new addition in the same publication.
         if status == '??' and path in changes and changes[path].status[0] == 'D':
@@ -391,6 +405,9 @@ def reconcile_deployment_history(context: PublishContext) -> None:
 def generate_commit_message(context: PublishContext, selected: set[str] | None = None) -> str:
     """Generate deterministic text from receipts and actual selected paths."""
     changes = [c for c in context.changes if selected is None or c.path in selected]
+    if not context.head:
+        context.message = 'Initial project snapshot' if changes else ''
+        return context.message
     relevant = {r['deployment_id'] for c in changes for r in context.attribution.get(c.path, [])}
     receipts = [r for r in context.receipts if r['deployment_id'] in relevant]
     title = receipts[0]['manifest']['title'] if len(receipts) == 1 else f'Update {context.project.name}'
@@ -458,7 +475,7 @@ def validate_commit_plan(context: PublishContext) -> None:
 
 
 def commit(context: PublishContext, selected: set[str], message: str) -> None:
-    """Commit reviewed whole files using an isolated index based on HEAD.
+    """Commit reviewed whole files using an isolated index based on HEAD or an empty tree.
 
     Args:
         context: Prepared publication plan.
@@ -470,6 +487,8 @@ def commit(context: PublishContext, selected: set[str], message: str) -> None:
     """
     validate_commit_plan(context)
     paths = sorted(selected)
+    if not context.changes:
+        raise PublishError('NOTHING_TO_COMMIT', 'No eligible files to commit.')
     if not paths or not selected <= {c.path for c in context.changes} or not message.strip():
         raise PublishError('INVALID_SELECTION', 'Select reviewed paths and provide a commit message')
     changes = [c for c in context.changes if c.path in selected]
@@ -498,13 +517,15 @@ def commit(context: PublishContext, selected: set[str], message: str) -> None:
             reconciled = Path(directory) / 'real.index'
             context.step = 'stage_changes'
             context.log('INFO stage_changes (isolated index)')
-            git(context, 'read-tree', context.head, index_file=isolated)
+            base = context.head or '--empty'
+            git(context, 'read-tree', base, index_file=isolated)
+            original_tree = (decode(git(context, 'rev-parse', f'{context.head}^{{tree}}')).strip()
+                             if context.head else decode(git(context, 'write-tree', index_file=isolated)).strip())
             if working:
                 git(context, 'add', '-A', '--', *working, index_file=isolated)
             if removals:
                 git(context, 'update-index', '--force-remove', '--', *removals, index_file=isolated)
             tree = decode(git(context, 'write-tree', index_file=isolated)).strip()
-            original_tree = decode(git(context, 'rev-parse', f'{context.head}^{{tree}}')).strip()
             if tree == original_tree:
                 raise PublishError('NOTHING_TO_COMMIT', 'Selected working files already match HEAD; no commit needed.')
             # Prepare the replacement index from the original, not the isolated
@@ -513,7 +534,7 @@ def commit(context: PublishContext, selected: set[str], message: str) -> None:
                 shutil.copyfile(index, reconciled)
                 os.fchmod(locked.fileno(), stat.S_IMODE(index.stat().st_mode))
             else:
-                git(context, 'read-tree', context.head, index_file=reconciled)
+                git(context, 'read-tree', base, index_file=reconciled)
             git(context, 'reset', '-q', tree, '--', *paths, index_file=reconciled)
             # Check reviewed state again after running filters and preparing both indexes.
             context.prepared = True
@@ -545,22 +566,85 @@ def commit(context: PublishContext, selected: set[str], message: str) -> None:
             lock.unlink(missing_ok=True)
 
 
+def push_destination(context: PublishContext) -> tuple[str, str, bool]:
+    """Resolve an existing upstream or an unambiguous first-push destination.
+
+    Args:
+        context: Validated project with a named branch.
+
+    Returns:
+        Remote name, destination ref and whether upstream must be established.
+
+    Raises:
+        PublishError: If the configured destination is missing or ambiguous.
+    """
+    remote = decode(git(context, 'config', '--get-all', f'branch.{context.branch}.remote',
+                        allowed=(0, 1))).strip()
+    destination = decode(git(context, 'config', '--get-all', f'branch.{context.branch}.merge',
+                             allowed=(0, 1))).strip()
+    remotes = decode(git(context, 'remote')).splitlines()
+    establish = not remote and not destination
+    if establish:
+        if not remotes:
+            raise PublishError('MISSING_REMOTE', 'No Git remote configured. Add a remote before pushing; local commits are still available.')
+        if len(remotes) != 1:
+            raise PublishError('INVALID_UPSTREAM', 'Multiple remotes configured. Set the branch upstream explicitly before pushing.')
+        remote = remotes[0]
+        destination = f'refs/heads/{context.branch}'
+    if (remote not in remotes or remote == '.' or remote.startswith('-')
+            or '\n' in remote or '\n' in destination or not destination.startswith('refs/heads/')):
+        raise PublishError('INVALID_UPSTREAM', 'Configure a valid remote branch upstream before pushing.')
+    git(context, 'check-ref-format', destination)
+    if establish:
+        mirror = decode(git(context, 'config', '--type=bool', '--get',
+                            f'remote.{remote}.mirror', allowed=(0, 1))).strip()
+        urls = decode(git(context, 'remote', 'get-url', '--push', '--all', remote)).splitlines()
+        if mirror == 'true' or len(urls) != 1:
+            raise PublishError('INVALID_UPSTREAM', 'Configure one non-mirror push destination before establishing an upstream.')
+    return remote, destination, establish
+
+
 def push(context: PublishContext, *, expected_commit: str | None = None,
-         expected_branch: str | None = None) -> None:
-    """Push the current branch to its configured upstream, never force."""
+         expected_branch: str | None = None,
+         expected_destination: tuple[str, str, bool] | None = None) -> None:
+    """Push the branch, establishing a missing upstream when unambiguous."""
     execute_steps(context, validate_project)
     context.step = 'validate_upstream'
+    if not context.head:
+        raise PublishError('NO_COMMITS', 'Create an initial commit before pushing.')
     if expected_commit is not None and (context.head != expected_commit or context.branch != expected_branch):
         raise PublishError('PLAN_CHANGED', 'Branch or HEAD changed after commit; review before pushing')
-    remote = decode(git(context, 'config', '--get', f'branch.{context.branch}.remote')).strip()
-    destination = decode(git(context, 'config', '--get', f'branch.{context.branch}.merge')).strip()
-    if not remote or remote == '.' or remote.startswith('-') or not destination.startswith('refs/heads/'):
-        raise PublishError('INVALID_UPSTREAM', 'Configure a remote branch upstream before pushing')
+    if expected_branch is not None and context.branch != expected_branch:
+        raise PublishError('PLAN_CHANGED', 'Branch changed after review; review before pushing')
+    target = push_destination(context)
+    if expected_destination is not None and target != expected_destination:
+        raise PublishError('PLAN_CHANGED', 'Push destination changed after review; authorize again.')
+    remote, destination, establish = target
     context.step = 'push_changes'
-    output = git(context, 'push', '--no-force', '--no-follow-tags', '--recurse-submodules=no', remote,
-                 f'HEAD:{destination}')
+    options = ('--no-force', '--no-follow-tags', '--recurse-submodules=no')
+    if establish:
+        # A named local branch is required for Git to record its tracking ref.
+        output = git(context, 'push', *options, '--set-upstream', remote,
+                     f'refs/heads/{context.branch}:{destination}')
+    else:
+        output = git(context, 'push', *options, remote, f'HEAD:{destination}')
     context.log(redact(decode(output)))
 
+
+def review_diff(context: PublishContext, paths: list[str]) -> str:
+    """Return selected file differences, including initial working additions."""
+    if not paths:
+        return ''
+    if context.head:
+        return redact(decode(git(context, 'diff', '--no-ext-diff', '--no-textconv',
+                                 'HEAD', '--', *paths)))
+    # There is no HEAD to diff against. Compare working files with an empty
+    # file without touching either the real index or an isolated staging index.
+    return redact(decode(b''.join(
+        git(context, 'diff', '--no-index', '--no-ext-diff', '--no-textconv',
+            '--', os.devnull, f'./{path}', allowed=(0, 1))
+        for path in paths
+    )))
 
 
 RELEASE_VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?')
@@ -679,6 +763,8 @@ def update_version_bytes(raw: bytes, current: str, new: str) -> bytes:
 def release_clean(context: PublishContext) -> None:
     """Require a clean named branch and a tracked regular package configuration."""
     validate_project(context)
+    if not context.head:
+        raise PublishError('NO_COMMITS', 'Create an initial commit before creating a release.')
     if git(context, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'):
         raise PublishError('RELEASE_DIRTY', 'Commit or resolve existing working tree and index changes '
                            'using the normal Commit/Push workflow before creating a release.')
@@ -855,6 +941,8 @@ def current_release(context: PublishContext) -> ReleaseReceipt | None:
     """Recognize an existing version commit and matching annotated tag for retry."""
     version, raw = read_release_version(context.project)
     validate_project(context)
+    if not context.head:
+        return None
     tag = f'v{version}'
     obj = local_tag_object(context, tag)
     if not obj or decode(git(context, 'cat-file', '-t', obj)).strip() != 'tag':
@@ -1155,6 +1243,10 @@ def create_publish_panel(root: Path, history_dir: Path, *, on_busy=lambda busy: 
                 else:
                     self.release_version_label.setToolTip('')
                     try:
+                        validate_project(probe)
+                        if not probe.head:
+                            self.release_targets = {}
+                            raise PublishError('NO_COMMITS', 'Create an initial commit before creating a release.')
                         tags = decode(git(probe, 'tag', '--list', '--merged', 'HEAD',
                                           '--sort=-version:refname', 'v*')).splitlines()
                         latest = next((tag for tag in tags if RELEASE_VERSION.fullmatch(tag[1:])), '—')
@@ -1427,8 +1519,11 @@ def create_publish_panel(root: Path, history_dir: Path, *, on_busy=lambda busy: 
                 self.message.setPlainText(context.message)
                 count = len(context.changes)
                 self.changes_title.setText(f'Pending changes ({count})')
-                self.set_result('Ready to publish' if count else 'Nothing to commit',
-                                f'{count} publishable files.' if count else 'You can still push existing local commits.', state='success')
+                title = 'Ready for initial commit' if not context.head else 'Ready to publish'
+                empty_detail = ('No eligible files for the initial commit.' if not context.head
+                                else 'You can still push existing local commits.')
+                self.set_result(title if count else 'Nothing to commit',
+                                f'{count} publishable files.' if count else empty_detail, state='success')
                 return
             if self.operation in ('commit', 'commit_push'):
                 context.prepared = False
@@ -1473,17 +1568,42 @@ def create_publish_panel(root: Path, history_dir: Path, *, on_busy=lambda busy: 
             paths = sorted(self.selected())
             self.diff_text = ''
             def view():
-                text = redact(decode(git(context, 'diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--', *paths))) if paths else ''
-                self.events.put(('diff', text + '\nUntracked files are listed in the changes table.'))
+                if not context.head:
+                    validate_commit_plan(context)
+                text = review_diff(context, paths)
+                note = '\nUntracked files are listed in the changes table.' if context.head else ''
+                self.events.put(('diff', text + note))
             self.set_result('Reading changes…', state='running')
             self.start('diff', view)
+
+        def authorize_push_target(self):
+            """Resolve and display the exact branch destination before authorization."""
+            probe = PublishContext(self.context.project, history_dir, log=lambda _: None)
+            validate_project(probe)
+            target = push_destination(probe)
+            remote, destination, establish = target
+            detail = f'{remote}/{destination.removeprefix("refs/heads/")}'
+            if establish:
+                detail += ' (establish upstream)'
+            return probe, target, detail
 
         def publish(self, do_push):
             paths = self.selected()
             message = self.message.toPlainText()
+            target = None
+            suffix = '?'
+            if do_push:
+                try:
+                    probe, target, detail = self.authorize_push_target()
+                    if (probe.branch, probe.head) != (self.context.branch, self.context.head):
+                        raise PublishError('PLAN_CHANGED', 'Branch or HEAD changed; prepare again.')
+                except PublishError as exc:
+                    self.set_result('Push unavailable — use Commit to save locally', str(exc), state='failed')
+                    return
+                suffix = f' and push to {detail}?'
             if QMessageBox.question(self, 'Authorize publication',
                                     f'Commit {len(paths)} whole files in {self.context.project.name}' +
-                                    (' and push to the configured upstream?' if do_push else '?')) != QMessageBox.StandardButton.Yes:
+                                    suffix) != QMessageBox.StandardButton.Yes:
                 return
             context = self.context
             context.committed = ''
@@ -1498,18 +1618,30 @@ def create_publish_panel(root: Path, history_dir: Path, *, on_busy=lambda busy: 
                 if do_push:
                     self.events.put(('phase', ('Commit', 'Complete')))
                     self.events.put(('phase', ('Push', 'Running')))
-                    push(context, expected_commit=context.committed, expected_branch=context.branch)
+                    push(context, expected_commit=context.committed, expected_branch=context.branch,
+                         expected_destination=target)
             self.start('commit_push' if do_push else 'commit', operation)
 
         def push_only(self):
-            if QMessageBox.question(self, 'Authorize push', f'Push {self.context.project.name} current branch to its configured upstream?') == QMessageBox.StandardButton.Yes:
+            try:
+                probe, target, detail = self.authorize_push_target()
+                if not probe.head:
+                    raise PublishError('NO_COMMITS', 'Create an initial commit before pushing.')
+                if self.reviewed_branch and probe.branch != self.reviewed_branch:
+                    raise PublishError('PLAN_CHANGED', 'Branch changed after commit; review before pushing.')
+                if self.context.committed and probe.head != self.context.committed:
+                    raise PublishError('PLAN_CHANGED', 'HEAD changed after commit; review before pushing.')
+            except PublishError as exc:
+                self.set_result('Push unavailable', str(exc), state='failed')
+                return
+            if QMessageBox.question(self, 'Authorize push', f'Push {self.context.project.name} current branch to {detail}?') == QMessageBox.StandardButton.Yes:
                 context = self.context
                 context.diagnostics.clear()
                 self.set_phase('Push', 'Running')
                 self.set_result('Pushing…', state='running')
-                expected = context.committed or None
-                branch = self.reviewed_branch or None
-                self.start('push', lambda: push(context, expected_commit=expected, expected_branch=branch))
+                self.start('push', lambda: push(context, expected_commit=probe.head,
+                                                expected_branch=probe.branch,
+                                                expected_destination=target))
 
         def copy_diagnostics(self):
             records = self.context.diagnostics if self.context else []

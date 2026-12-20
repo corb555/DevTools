@@ -1,5 +1,18 @@
 # DevTools Change Log
 
+## 2026-12-19
+
+<!-- deployment:c921914ae21f667b73f321ce16e17d5d1206636707a5504e3c3333c71f2ebd3b -->
+### 13:54 — Support initial Git commits in DevWorkbench
+
+Prepare and review repositories with no HEAD, create reviewed root commits with the isolated index, and establish an unambiguous upstream on the first push. Keep release version changes separate. Add real Git regression tests for initial and established repositories, ignore rules, staging preservation, stale plans, and push failures.
+
+1 modified file · 1 added file
+
+- ` DevTools/git_publish.py ` — Modified
+- ` tests/test_git_publish_initial.py ` — Added
+
+
 ## 2026-12-16
 
 <!-- deployment:6a1bf0364b89e11493e0c9b94b0e98af2fb1765d1fbf16e2e0ed3057e6416db7 -->
